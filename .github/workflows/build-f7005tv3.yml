@@ -9,9 +9,9 @@ on:
         required: false
         default: 'next'
       version_tag:
-        description: '版本标识，会写进固件本体与产物文件名；留空则自动用 分支+日期+上游短哈希'
+        description: '版本前缀。默认沿用你现网固件的版本写法 ImmortalWrt 25.12-SNAPSHOT r0-短哈希，系统自动补 r0-短哈希-日期；改成 v1.0 之类也照样会补哈希与日期'
         required: false
-        default: ''
+        default: '25.12-SNAPSHOT'
       clean_build:
         description: '忽略缓存，全新编译'
         type: boolean
@@ -37,14 +37,22 @@ jobs:
     steps:
       - name: 解析版本标识
         run: |
-          VER="${{ inputs.version_tag }}"
+          RAW="${{ inputs.version_tag }}"
           BR="${{ inputs.branch }}"
-          if [ -z "$VER" ]; then
-            SHA=$(git ls-remote https://github.com/fxfall/ZWRT.git "refs/heads/$BR" 2>/dev/null | cut -c1-8)
-            VER="${BR}-$(date -u +%Y%m%d)-${SHA:-unknown}"
-          fi
-          # 过滤掉会破坏文件名的字符
+          [ -z "$RAW" ] && RAW="ZWRT-25.12-SNAPSHOT"
+          SHA=$(git ls-remote https://github.com/fxfall/ZWRT.git "refs/heads/$BR" 2>/dev/null | cut -c1-8)
+          SHA="${SHA:-unknown}"
+          DATE=$(date -u +%Y%m%d)
+          # 已经带短哈希就不重复加，只补日期；没带就哈希+日期都补上
+          # 对齐 ImmortalWrt 的 VERSION_CODE 写法：r0-<短哈希>
+          case "$RAW" in
+            *"$SHA"*)   VER="$RAW-$DATE" ;;
+            r0-*|*-r0-*) VER="$RAW-$SHA-$DATE" ;;
+            *)          VER="$RAW-r0-$SHA-$DATE" ;;
+          esac
+          # 空格、中文等一律转成 -，保证文件名安全
           VER=$(printf '%s' "$VER" | tr -c 'A-Za-z0-9._+' '-')
+          VER=$(printf '%s' "$VER" | sed 's/^-*//;s/-*$//')
           echo "VER=$VER" >> "$GITHUB_ENV"
           echo "BRANCH=$BR" >> "$GITHUB_ENV"
           echo "本次固件版本标识：$VER"
@@ -198,21 +206,22 @@ jobs:
               f.write("恢复 %d / 追加 %d\n仍未选中: %s\n"
                       % (revived, len(extra), ", ".join(miss) if miss else "无"))
           PYEOF
-          # 版本标识写进固件：/etc/openwrt_release 的 DISTRIB_DESCRIPTION 会带上，LuCI 概览也能看到
-          if grep -q '^CONFIG_VERSION_NICKNAME=' .config; then
-            sed -i "s|^CONFIG_VERSION_NICKNAME=.*|CONFIG_VERSION_NICKNAME=\"$VER\"|" .config
-            echo "已写入 CONFIG_VERSION_NICKNAME=$VER"
-          else
-            echo "该分支未暴露 VERSION_NICKNAME 选项，跳过（不影响编译）"
-          fi
-          # files/ 目录内容会被并进 rootfs，所以这个文件一定进固件
+          # 该仓库 kconfig 里没有 VERSION_NICKNAME 符号，改 .config 无效，
+          # 所以版本信息走 files/ 目录合并进 rootfs，必定落盘且不干扰上游版本机制
           mkdir -p files/etc
           {
-            echo "firmware  : ZWRT ZTE ZXHN F7005TV3"
-            echo "version   : $VER"
-            echo "source    : fxfall/ZWRT @ $BRANCH"
-            echo "built_utc : $(date -u +%FT%TZ)"
+            echo "firmware   : ZWRT ZTE ZXHN F7005TV3 (China Telecom)"
+            echo "version    : $VER"
+            echo "immwrt-style: ImmortalWrt 25.12-SNAPSHOT r0-${SHA}  (与你 LuCI 状态页同一写法)"
+            echo "source     : fxfall/ZWRT @ $BRANCH @ $(git rev-parse --short=8 HEAD)"
+            echo "built_utc  : $(date -u +%FT%TZ)"
+            echo "-- 以下照抄上游 include/version.mk，固件发行版自称以此为准 --"
+            grep -E '^VERSION_(DIST|NUMBER|CODE|REPO):=' include/version.mk || echo "(version.mk 未取到)"
           } > files/etc/custom_version
+          # 顺带记录本次上游内核版本，方便和现网对比
+          grep -m1 -E '^LINUX_VERSION' include/kernel.mk 2>/dev/null >> files/etc/custom_version || true
+          echo "已生成 files/etc/custom_version："
+          cat files/etc/custom_version
           echo "启用包总数: $(grep -c '^CONFIG_PACKAGE_.*=y$' .config)"
 
       - name: 编译固件
@@ -251,6 +260,7 @@ jobs:
             echo "## 固件产物（版本：$VER）"
             echo
             echo "- 版本标识：\`$VER\`"
+            echo "- 固件内部发行版自称见 \"/etc/custom_version\"（ZWRT 仓库已把 VERSION_DIST 改为 ZWRT）"
             echo "### 文件清单"
             echo '```'
             ls -l bin/targets/zte/zx279133/ 2>/dev/null || echo "无产物（看上面日志）"
