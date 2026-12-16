@@ -238,13 +238,19 @@ jobs:
           cd "$WORK/bin/targets/zte/zx279133"
           echo "重命名前："
           ls -1
+          # 版本串插在设备名之后、类型后缀之前，保证可读也保证可重复执行
           for f in *squashfs-sysupgrade.bin *initramfs.itb; do
             [ -f "$f" ] || continue
-            case "$f" in *"-""$VER""-"*) continue ;; esac
-            ext="${f##*.}"
-            stem="${f%.*}"
-            mv -f "$f" "${stem}-${VER}.${ext}"
-            echo "  $f  ->  ${stem}-${VER}.${ext}"
+            case "$f" in *"$VER"*) continue ;; esac
+            case "$f" in
+              *-squashfs-sysupgrade.bin) base="${f%-squashfs-sysupgrade.bin}"; tail_s="-squashfs-sysupgrade"; ext=bin ;;
+              *-initramfs.itb)           base="${f%-initramfs.itb}";           tail_s="-initramfs";           ext=itb ;;
+              *) continue ;;
+            esac
+            # 设备段按你的写法：zte_f7005tv3 -> F7005TV3（前面的 zte 已表示厂商，不再重复）
+            base="${base/zte_f7005tv3/F7005TV3}"
+            mv -f "$f" "${base}-${VER}${tail_s}.${ext}"
+            echo "  $f  ->  ${base}-${VER}${tail_s}.${ext}"
           done
           # 校验文件里的名字也要跟着更新，否则 sha256sums 与产物对不上
           if ls sha256sums >/dev/null 2>&1; then rm -f sha256sums; fi
