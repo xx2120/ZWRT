@@ -79,7 +79,7 @@ jobs:
             rsync time unzip wget xxd zlib1g-dev zstd squashfs-tools u-boot-tools file \
             bzip2 curl autoconf automake autopoint po4a swig re2c help2man texinfo \
             p7zip-full upx-ucl qemu-utils ninja-build meson libfuse2 libffi-dev \
-            python3-setuptools gcc-multilib g++-multilib || true
+            python3-setuptools gcc-multilib g++-multilib bc dwarves libbpf-dev || true
           df -h /
 
       - name: 恢复下载缓存
@@ -222,14 +222,44 @@ jobs:
           grep -m1 -E '^LINUX_VERSION' include/kernel.mk 2>/dev/null >> files/etc/custom_version || true
           echo "已生成 files/etc/custom_version："
           cat files/etc/custom_version
+          # bpf-headers 依赖 clang：不显式指定就用 /invalid/clang 直接报版本过低，
+          # 这里让它在宿主机找 clang（runner 自带 clang 18，满足最低 12 的要求），
+          # 顺带省掉 tools/llvm-bpf 那 40 分钟自编译
+          sed -i -E '/^CONFIG_USE_LLVM_(HOST|BUILD|PREBUILT)=/d; /^# CONFIG_USE_LLVM_(HOST|BUILD|PREBUILT) is not set/d' .config
+          printf 'CONFIG_USE_LLVM_HOST=y\n' >> .config
+          echo "--- clang 可用性 ---"
+          command -v clang && clang --version | head -1
+          clang --target=bpfel -dM -E - < /dev/null | grep __clang_major__ || echo "警告：clang 不支持 bpf target"
           echo "启用包总数: $(grep -c '^CONFIG_PACKAGE_.*=y$' .config)"
+
+      - name: 环境快照
+        run: |
+          echo "== 磁盘 =="; df -h / /tmp || true
+          echo "== 内存 =="; free -h || true
+          echo "== CPU =="; nproc
+          echo "== 工作目录 =="; ls -ld "$WORK" || true
 
       - name: 编译固件
         run: |
           cd "$WORK"
           export FORCE_UNSAFE_CONFIGURE=1
-          make -j"$(nproc)" -l"$(nproc)" 2>&1 | tail -500
-          echo "编译结束，开始检查产物"
+          # 完整日志落盘 build.log（失败时随 artifact 上传），控制台只看最后 200 行
+          set -o pipefail
+          if make -j"$(nproc)" -l"$(nproc)" 2>&1 | tee build.log | tail -200; then
+            echo "编译成功"
+          else
+            rc=$?
+            echo "::error::make 失败，退出码 $rc —— 下面是错误摘要"
+            {
+              echo "########## 错误摘要 ##########"
+              grep -nE "No space left on device|Cannot allocate memory|Killed|Out of memory|\bError [0-9]|ERROR:|fatal error|collect2|\*\*\* \[" build.log | tail -60
+              echo "########## 磁盘 ##########"
+              df -h / || true
+              echo "########## 内存 ##########"
+              free -h || true
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+            exit "$rc"
+          fi
           ls -l bin/targets/zte/zx279133/
 
       - name: 产物文件名加入版本标识
@@ -312,7 +342,8 @@ jobs:
         with:
           name: build-info-${{ env.VER }}
           path: |
-            zwrt/.config
-            zwrt/logs/
+            ${{ env.WORK }}/.config
+            ${{ env.WORK }}/build.log
+            ${{ env.WORK }}/logs/
           if-no-files-found: warn
           retention-days: 14
