@@ -234,6 +234,8 @@ jobs:
 
       - name: 产物文件名加入版本标识
         if: success()
+        # 改名失败属于小事：不判红，让固件照常上传，Summary 里会提示没改成
+        continue-on-error: true
         run: |
           cd "$WORK/bin/targets/zte/zx279133"
           echo "重命名前："
@@ -294,7 +296,8 @@ jobs:
           cp -a "$WORK"/dl/. ~/zwrt-dl/ 2>/dev/null || true
 
       - name: 上传固件
-        if: success()
+        # 除人为取消外一律上传：即便收尾步骤意外失败，固件也能拿到
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: ZWRT-F7005TV3-${{ env.VER }}
