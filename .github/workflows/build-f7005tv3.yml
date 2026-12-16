@@ -232,6 +232,52 @@ jobs:
           clang --target=bpfel -dM -E - < /dev/null | grep __clang_major__ || echo "警告：clang 不支持 bpf target"
           echo "启用包总数: $(grep -c '^CONFIG_PACKAGE_.*=y$' .config)"
 
+      - name: 预下载所有源码（README 要求先 make download）
+        run: |
+          cd "$WORK"
+          export FORCE_UNSAFE_CONFIGURE=1
+          set +e
+          make -j8 download > /tmp/download.log 2>&1
+          rc=$?
+          set -e
+          echo "download rc=$rc"
+          grep -iE "failed|hash mismatch|not found" /tmp/download.log | head -40 || true
+          echo "已下载源码包: $(ls dl 2>/dev/null | wc -l)"; du -sh dl 2>/dev/null || true
+          [ $rc -ne 0 ] && echo "::warning::make download 存在失败项，继续编译"
+
+      - name: 预检 bpf-headers（几分钟出结果）
+        run: |
+          cd "$WORK"
+          export FORCE_UNSAFE_CONFIGURE=1
+          set +e
+          make -j1 V=s package/kernel/bpf-headers/compile > /tmp/bpf.log 2>&1
+          rc=$?
+          set -e
+          if [ $rc -eq 0 ]; then echo "bpf-headers 预检通过"; exit 0; fi
+          clean() { sed -e "s/\x1b\[[0-9;]*m//g"; }
+          {
+            echo "## ❌ bpf-headers 预检失败"
+            echo
+            echo "**这一步只编 bpf-headers 单包，几分钟出结果，不用等整轮编译。**"
+            echo
+            echo "### 错误输出（尾部 60 行）"
+            echo '```text'
+            tail -60 /tmp/bpf.log | clean
+            echo '```'
+            echo
+            echo "### LLVM 配置"
+            echo '```text'
+            grep -E "^CONFIG_USE_LLVM" .config || echo "(未设置)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          MSG=$(tail -12 /tmp/bpf.log | clean | sed ":a;N;$!ba;s/\n/%0A/g" | cut -c1-6000)
+          echo "::error title=bpf-headers 预检失败::$MSG"
+          echo "########## bpf.log 尾部 ##########"; tail -120 /tmp/bpf.log
+          echo "########## logs 目录 ##########"; ls -R logs 2>/dev/null | head -30
+          for f in $(find logs -type f -name '*.txt' 2>/dev/null | head -5); do echo "----- $f -----"; tail -80 "$f"; done
+          echo "########## LLVM 配置 ##########"; grep -E '^CONFIG_USE_LLVM' .config || echo "(未设置)"
+          exit 1
+
       - name: 环境快照
         run: |
           echo "== 磁盘 =="; df -h / /tmp || true
@@ -249,15 +295,47 @@ jobs:
             echo "编译成功"
           else
             rc=$?
+            clean() { sed -e "s/\x1b\[[0-9;]*m//g"; }
             echo "::error::make 失败，退出码 $rc —— 下面是错误摘要"
             {
               echo "########## 错误摘要 ##########"
               grep -nE "No space left on device|Cannot allocate memory|Killed|Out of memory|\bError [0-9]|ERROR:|fatal error|collect2|\*\*\* \[" build.log | tail -60
+              echo "########## build.log 尾部 120 行 ##########"
+              tail -120 build.log
+              echo "########## logs 目录文件 ##########"
+              find logs -type f -name '*.txt' 2>/dev/null | head -30
+              for f in $(find logs -type f -name '*.txt' 2>/dev/null | head -5); do
+                echo "----- $f -----"; tail -60 "$f"
+              done
               echo "########## 磁盘 ##########"
               df -h / || true
               echo "########## 内存 ##########"
               free -h || true
             } | tee -a "$GITHUB_STEP_SUMMARY"
+            # 同时写入 run 页面中部 Summary（Markdown 分块，便于截图）
+            {
+              echo "## ❌ 编译失败（退出码 $rc）"
+              echo
+              echo "### 1. build.log 中的错误行"
+              echo '```text'
+              grep -nE "No space left on device|Cannot allocate memory|Killed|Out of memory|Error [0-9]|ERROR:|fatal error|collect2|\*\*\* \[" build.log | tail -40 | clean
+              echo '```'
+              echo
+              echo "### 2. build.log 尾部 80 行"
+              echo '```text'
+              tail -80 build.log | clean
+              echo '```'
+              echo
+              echo "### 3. logs 目录里的包日志"
+              echo '```text'
+              for f in $(find logs -type f -name "*.txt" 2>/dev/null | head -5); do
+                echo "----- $f -----"; tail -50 "$f" | clean
+              done
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            MSG=$(grep -E "ERROR:|error:|Error [0-9]|failed to build" build.log | tail -8 | clean | sed ":a;N;$!ba;s/\n/%0A/g" | cut -c1-6000)
+            [ -z "$MSG" ] && MSG=$(tail -8 build.log | clean | sed ":a;N;$!ba;s/\n/%0A/g" | cut -c1-6000)
+            echo "::error title=编译失败（退出码 $rc）::$MSG"
             exit "$rc"
           fi
           ls -l bin/targets/zte/zx279133/
