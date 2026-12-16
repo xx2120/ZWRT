@@ -1,0 +1,243 @@
+name: Build ZWRT for ZTE F7005TV3 (CT)
+
+# 只有手动点 Run workflow 才会编译，push 不会自动跑，省额度
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'ZWRT 分支'
+        required: false
+        default: 'next'
+      clean_build:
+        description: '忽略缓存，全新编译'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # 想更快把 runs-on 换成 ubuntu-24.04-16（16 核，但按 16 倍计 Action 额度）
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    defaults:
+      run:
+        # 关键：必须 pipefail，否则 make 失败会被后面的管道吞掉、误报成功
+        shell: bash
+
+    env:
+      WORK: ${{ github.workspace }}/zwrt
+
+    steps:
+      - name: 检查是否自带完整 config
+        run: |
+          if [ -f "$GITHUB_WORKSPACE/f7005tv3.config" ]; then
+            echo "FOUND_FULL_CONFIG=1" >> "$GITHUB_ENV"
+            echo "将使用仓库内的 f7005tv3.config"
+          else
+            echo "FOUND_FULL_CONFIG=0" >> "$GITHUB_ENV"
+            echo "未找到，使用工作流内嵌配置"
+          fi
+
+      - name: 释放磁盘并安装编译依赖
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            build-essential clang llvm lld cmake cpio device-tree-compiler \
+            flex bison git gettext gawk libncurses-dev libssl-dev libelf-dev libgmp3-dev \
+            libltdl-dev libmpc-dev libmpfr-dev libpython3-dev libreadline-dev libtool \
+            libyaml-dev pkgconf python3 python3-ply python3-docutils python3-pyelftools \
+            rsync time unzip wget xxd zlib1g-dev zstd squashfs-tools u-boot-tools file \
+            bzip2 curl autoconf automake autopoint po4a swig re2c help2man texinfo \
+            p7zip-full upx-ucl qemu-utils ninja-build meson libfuse2 libffi-dev \
+            python3-setuptools gcc-multilib g++-multilib || true
+          df -h /
+
+      - name: 恢复下载缓存
+        if: ${{ !inputs.clean_build }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/zwrt-dl
+            ~/.ccache
+          key: zwrt-dl-${{ github.run_id }}
+          restore-keys: |
+            zwrt-dl-
+
+      - name: 拉取 ZWRT 源码（失败自动重试）
+        run: |
+          ok=0
+          for i in 1 2 3 4; do
+            if git clone --depth 1 -b "${{ inputs.branch }}" https://github.com/fxfall/ZWRT.git "$WORK"; then
+              ok=1; break
+            fi
+            echo "第 $i 次 clone 失败，重试"; rm -rf "$WORK"; sleep 10
+          done
+          [ "$ok" = "1" ] || { echo "::error::ZWRT 源码拉取失败"; exit 1; }
+          git -C "$WORK" log --oneline -1
+
+      - name: 拉取 feeds 并校验 luci.mk
+        run: |
+          cd "$WORK"
+          for feed in packages luci; do
+            ok=0
+            for i in 1 2 3 4 5; do
+              if ./scripts/feeds update "$feed" && [ -d "feeds/$feed" ]; then ok=1; break; fi
+              echo "feed $feed 第 $i 次失败，重试"; rm -rf "feeds/$feed"; sleep 10
+            done
+            [ "$ok" = "1" ] || { echo "::error::feed $feed 拉取失败"; exit 1; }
+          done
+          # 少了这个文件，所有 luci-app-* 会静默从配置里消失（本次最大的坑）
+          [ -f feeds/luci/luci.mk ] || { echo "::error::缺 feeds/luci/luci.mk"; exit 1; }
+          ./scripts/feeds install -a
+          # 注意：此处绝不能 make clean，它会删掉 feeds/luci
+
+      - name: 补齐仓库缺失的第三方 LuCI 包
+        run: |
+          cd "$WORK"
+          mkdir -p package/extra
+          fetch_dir() {
+            local repo="$1" ref="$2" top="$3" sub="$4" dst="$5"
+            [ -d "package/extra/$dst" ] && { echo "已有 $dst"; return 0; }
+            local i
+            for i in 1 2 3; do
+              if curl -sSL -m 300 "https://codeload.github.com/$repo/tar.gz/refs/heads/$ref" -o "/tmp/$dst.tgz" \
+                 && tar xzf "/tmp/$dst.tgz" -C /tmp && [ -e "/tmp/$top/$sub" ]; then
+                mkdir -p "package/extra/$dst"
+                cp -a "/tmp/$top/$sub/." "package/extra/$dst/" && { echo "已补 $dst"; return 0; }
+              fi
+              sleep 5
+            done
+            echo "::warning::$repo 拉取失败，$dst 将缺失"
+            return 0
+          }
+          fetch_dir sbwml/luci-app-mosdns v5 luci-app-mosdns-5 luci-app-mosdns luci-app-mosdns
+          fetch_dir sbwml/luci-app-mosdns v5 luci-app-mosdns-5 geo2txt geo2txt
+          fetch_dir jerrykuku/luci-app-argon-config master luci-app-argon-config-master . luci-app-argon-config
+          ls package/extra/
+
+      - name: 生成配置（机型 zte_f7005tv3）
+        run: |
+          cd "$WORK"
+          if [ "$FOUND_FULL_CONFIG" = "1" ]; then
+            cp "$GITHUB_WORKSPACE/f7005tv3.config" .config
+          else
+            printf '%s\n' \
+              'CONFIG_TARGET_zte=y' \
+              'CONFIG_TARGET_zte_zx279133=y' \
+              'CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7005tv3=y' \
+              'CONFIG_TARGET_ROOTFS_SQUASHFS=y' \
+              'CONFIG_TARGET_ROOTFS_INITRAMFS=y' \
+              'CONFIG_LUCI_LANG_zh_Hans=y' \
+              'CONFIG_PACKAGE_luci=y' \
+              'CONFIG_PACKAGE_luci-ssl-openssl=y' \
+              'CONFIG_PACKAGE_luci-i18n-base-zh-cn=y' > .config
+          fi
+          printf 'CONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> .config
+          make defconfig > /tmp/defconfig.log 2>&1 || { tail -40 /tmp/defconfig.log; exit 1; }
+          python3 - <<'PYEOF'
+          import re
+          add = """luci-app-mosdns mosdns geo2txt luci-i18n-mosdns-zh-cn v2ray-geoip v2ray-geosite
+          luci-app-filebrowser filebrowser luci-i18n-filebrowser-zh-cn
+          luci-app-argon-config luci-theme-argon luci-i18n-argon-config-zh-cn
+          luci-app-ttyd ttyd luci-i18n-ttyd-zh-cn luci-app-openclash openssh-sftp-server
+          luci-app-ddns ddns-scripts ddns-scripts-cloudflare luci-i18n-ddns-zh-cn
+          luci-app-smartdns smartdns luci-i18n-smartdns-zh-cn
+          luci-app-appfilter luci-i18n-appfilter-zh-cn luci-app-wol luci-i18n-wol-zh-cn
+          luci-app-nfs luci-i18n-nfs-zh-cn luci-app-hd-idle luci-i18n-hd-idle-zh-cn
+          luci-app-cifs-mount luci-i18n-cifs-mount-zh-cn
+          luci-app-samba4 luci-i18n-samba4-zh-cn
+          wireguard-tools kmod-wireguard luci-proto-wireguard lrzsz
+          luci-app-upnp luci-i18n-upnp-zh-cn zram-swap htop dmesg drill wpad-mesh-openssl
+          luci-app-prism luci-app-flowproxy iputils-arping mcfast
+          luci-theme-aerowrt luci-app-fwupdate fwupdate luci-app-lumen luci-theme-design
+          dae dae-geoip dae-geosite luci-app-dae
+          zte-pon-tools luci-app-zte-pon luci-app-zte-iptv zte-iptv-msd zte-iptv-omcproxy
+          luci-app-zte-sqm npu-qos sqm-npu-policy luci-app-zte-audit zte-audit
+          zte-core zte-client-limits zte-wan-ports zx-sec-ctl""".split()
+          lines = open(".config").read().split("\n")
+          out, revived = [], 0
+          for line in lines:
+              m = re.match(r"^# CONFIG_PACKAGE_(\S+) is not set$", line)
+              if m and m.group(1) in add:
+                  out.append("CONFIG_PACKAGE_%s=y" % m.group(1))
+                  revived += 1
+              else:
+                  out.append(line)
+          have = {re.match(r"^CONFIG_PACKAGE_(\S+)=y$", l).group(1)
+                  for l in out if re.match(r"^CONFIG_PACKAGE_(\S+)=y$", l)}
+          extra = [p for p in add if p not in have]
+          out += ["", "# forced packages"] + ["CONFIG_PACKAGE_%s=y" % p for p in extra]
+          text = "\n".join(out)
+          open(".config", "w").write(text)
+          miss = [p for p in add if not re.search(r"^CONFIG_PACKAGE_%s=y$" % p, text, re.M)]
+          print("恢复 %d 个 / 追加 %d 个" % (revived, len(extra)))
+          print("仍未选中: %s" % (", ".join(miss) if miss else "无"))
+          with open("/tmp/pkg_report.txt", "w") as f:
+              f.write("恢复 %d / 追加 %d\n仍未选中: %s\n"
+                      % (revived, len(extra), ", ".join(miss) if miss else "无"))
+          PYEOF
+          echo "启用包总数: $(grep -c '^CONFIG_PACKAGE_.*=y$' .config)"
+
+      - name: 编译固件
+        run: |
+          cd "$WORK"
+          export FORCE_UNSAFE_CONFIGURE=1
+          make -j"$(nproc)" -l"$(nproc)" 2>&1 | tail -500
+          echo "编译结束，开始检查产物"
+          ls -l bin/targets/zte/zx279133/
+
+      - name: 产物与活动空间评估
+        if: always()
+        run: |
+          cd "$WORK" || exit 0
+          {
+            echo "## 固件产物"
+            echo '```'
+            ls -l bin/targets/zte/zx279133/ 2>/dev/null || echo "无产物（看上面日志）"
+            echo '```'
+            echo
+            echo "### 活动空间估算（UBI 共 216 MiB）"
+            BIG=$(ls -S bin/targets/zte/zx279133/*.itb bin/targets/zte/zx279133/*.bin 2>/dev/null | head -1)
+            if [ -n "$BIG" ]; then
+              MB=$(( $(stat -c%s "$BIG") / 1024 / 1024 ))
+              echo "- 最大镜像：\`$(basename "$BIG")\` ≈ ${MB} MiB"
+              echo "- 粗估可用活动空间 ≈ $((216 - MB)) MiB（未扣 UBIFS 自身开销，以刷机后 \`df -h /\` 为准）"
+            fi
+            echo
+            echo "### 包配置结果"
+            echo '```'
+            cat /tmp/pkg_report.txt 2>/dev/null || echo "无"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 回填下载缓存
+        if: always()
+        continue-on-error: true
+        run: |
+          mkdir -p ~/zwrt-dl
+          cp -a "$WORK"/dl/. ~/zwrt-dl/ 2>/dev/null || true
+
+      - name: 上传固件
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZWRT-F7005TV3-run${{ github.run_number }}
+          path: zwrt/bin/targets/zte/zx279133/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 上传配置与排错日志
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-info-run${{ github.run_number }}
+          path: |
+            zwrt/.config
+            zwrt/logs/
+          if-no-files-found: warn
+          retention-days: 14
