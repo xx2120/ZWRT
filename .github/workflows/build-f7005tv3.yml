@@ -8,6 +8,10 @@ on:
         description: 'ZWRT 分支'
         required: false
         default: 'next'
+      version_tag:
+        description: '版本标识，会写进固件本体与产物文件名；留空则自动用 分支+日期+上游短哈希'
+        required: false
+        default: ''
       clean_build:
         description: '忽略缓存，全新编译'
         type: boolean
@@ -31,6 +35,20 @@ jobs:
       WORK: ${{ github.workspace }}/zwrt
 
     steps:
+      - name: 解析版本标识
+        run: |
+          VER="${{ inputs.version_tag }}"
+          BR="${{ inputs.branch }}"
+          if [ -z "$VER" ]; then
+            SHA=$(git ls-remote https://github.com/fxfall/ZWRT.git "refs/heads/$BR" 2>/dev/null | cut -c1-8)
+            VER="${BR}-$(date -u +%Y%m%d)-${SHA:-unknown}"
+          fi
+          # 过滤掉会破坏文件名的字符
+          VER=$(printf '%s' "$VER" | tr -c 'A-Za-z0-9._+' '-')
+          echo "VER=$VER" >> "$GITHUB_ENV"
+          echo "BRANCH=$BR" >> "$GITHUB_ENV"
+          echo "本次固件版本标识：$VER"
+
       - name: 检查是否自带完整 config
         run: |
           if [ -f "$GITHUB_WORKSPACE/f7005tv3.config" ]; then
@@ -180,6 +198,21 @@ jobs:
               f.write("恢复 %d / 追加 %d\n仍未选中: %s\n"
                       % (revived, len(extra), ", ".join(miss) if miss else "无"))
           PYEOF
+          # 版本标识写进固件：/etc/openwrt_release 的 DISTRIB_DESCRIPTION 会带上，LuCI 概览也能看到
+          if grep -q '^CONFIG_VERSION_NICKNAME=' .config; then
+            sed -i "s|^CONFIG_VERSION_NICKNAME=.*|CONFIG_VERSION_NICKNAME=\"$VER\"|" .config
+            echo "已写入 CONFIG_VERSION_NICKNAME=$VER"
+          else
+            echo "该分支未暴露 VERSION_NICKNAME 选项，跳过（不影响编译）"
+          fi
+          # files/ 目录内容会被并进 rootfs，所以这个文件一定进固件
+          mkdir -p files/etc
+          {
+            echo "firmware  : ZWRT ZTE ZXHN F7005TV3"
+            echo "version   : $VER"
+            echo "source    : fxfall/ZWRT @ $BRANCH"
+            echo "built_utc : $(date -u +%FT%TZ)"
+          } > files/etc/custom_version
           echo "启用包总数: $(grep -c '^CONFIG_PACKAGE_.*=y$' .config)"
 
       - name: 编译固件
@@ -190,12 +223,35 @@ jobs:
           echo "编译结束，开始检查产物"
           ls -l bin/targets/zte/zx279133/
 
+      - name: 产物文件名加入版本标识
+        if: success()
+        run: |
+          cd "$WORK/bin/targets/zte/zx279133"
+          echo "重命名前："
+          ls -1
+          for f in *squashfs-sysupgrade.bin *initramfs.itb; do
+            [ -f "$f" ] || continue
+            case "$f" in *"-""$VER""-"*) continue ;; esac
+            ext="${f##*.}"
+            stem="${f%.*}"
+            mv -f "$f" "${stem}-${VER}.${ext}"
+            echo "  $f  ->  ${stem}-${VER}.${ext}"
+          done
+          # 校验文件里的名字也要跟着更新，否则 sha256sums 与产物对不上
+          if ls sha256sums >/dev/null 2>&1; then rm -f sha256sums; fi
+          sha256sum *.bin *.itb *.manifest > sha256sums 2>/dev/null || true
+          echo "重命名后："
+          ls -l
+
       - name: 产物与活动空间评估
         if: always()
         run: |
           cd "$WORK" || exit 0
           {
-            echo "## 固件产物"
+            echo "## 固件产物（版本：$VER）"
+            echo
+            echo "- 版本标识：\`$VER\`"
+            echo "### 文件清单"
             echo '```'
             ls -l bin/targets/zte/zx279133/ 2>/dev/null || echo "无产物（看上面日志）"
             echo '```'
@@ -225,7 +281,7 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: ZWRT-F7005TV3-run${{ github.run_number }}
+          name: ZWRT-F7005TV3-${{ env.VER }}
           path: zwrt/bin/targets/zte/zx279133/
           if-no-files-found: error
           retention-days: 30
@@ -235,7 +291,7 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
-          name: build-info-run${{ github.run_number }}
+          name: build-info-${{ env.VER }}
           path: |
             zwrt/.config
             zwrt/logs/
